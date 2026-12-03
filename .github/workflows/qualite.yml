@@ -333,6 +333,18 @@ jobs:
             echo "Pas de webpack.config.js : aucun front a compiler."
           fi
 
+      # Les gabarits referencent la feuille de style : sans compilation (var/tailwind, montee dans le
+      # conteneur avec app/), toute page repond 500. Meme etape que dans « tests ».
+      - name: Compilation de la feuille de style
+        if: steps.e2e.outputs.present == 'true'
+        working-directory: app
+        run: |
+          if php bin/console list tailwind --raw 2>/dev/null | grep -q '^tailwind:build'; then
+            php bin/console tailwind:build
+          else
+            echo "Bundle Tailwind absent — etape ignoree."
+          fi
+
       # Le .env racine fixe l'utilisateur du poste de developpement ; le runner a le sien.
       - name: Demarrer le stack de developpement
         if: steps.e2e.outputs.present == 'true'
