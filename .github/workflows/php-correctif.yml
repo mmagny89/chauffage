@@ -31,8 +31,9 @@ jobs:
   correctif:
     name: Dernier correctif de la branche PHP
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Comparer le .env au registre
         run: |
@@ -57,3 +58,11 @@ jobs:
             exit 1
           fi
           echo "PHP $declaree — dernier correctif de la branche $branche."
+
+      # Une faille publiée après la dernière PR ne se voit qu'ici. Même job, donc même minute
+      # facturée ; composer est fourni par le runner et lit composer.lock sans rien installer.
+      - name: Audit des dependances
+        if: ${{ !cancelled() }}
+        run: |
+          [ -f app/composer.lock ] || { echo "composer.lock absent — ignore."; exit 0; }
+          composer audit --locked --abandoned=report --working-dir=app

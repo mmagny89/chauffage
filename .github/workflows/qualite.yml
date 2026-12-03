@@ -1,32 +1,48 @@
-# Portes qualite et deploiement.
-#
-# Une porte = un job, nomme par ce qu'il prouve (skill
-# ci-pipeline-standards). Les portes s'enchainent par cout croissant, et
-# celles qui ne se doivent rien tournent en parallele.
-# Contraintes d'infrastructure : .claude/rules/stack-conventions.md, section ci/qualite.
+# Portes qualité et déploiement, économes en minutes Actions (compte gratuit : 2 000 par mois
+# pour les dépôts privés, chaque job étant arrondi à la minute supérieure) :
+#   - pull_request (hors brouillon) et push sur main : deux portes enchaînées, « Qualité — statique »
+#     puis « Qualité — tests » (une porte rouge arrête la suivante, sans minute perdue) ;
+#   - « Image — build du stage prod » et « Parcours d'interface » (Playwright, @smoke seulement) sur main, au
+#     lancement manuel, et sur une PR seulement si l'image ou l'interface change ; le parcours complet se joue
+#     en local avant la fusion (make avant-merge) ;
+#   - push sur develop : rien, sauf si DEPLOIEMENT_STAGING vaut « oui » (portes puis pré-production) ;
+#   - une modification limitée à docs/ et aux .md de la racine ne lance rien ;
+#   - lancement manuel possible une fois ce fichier présent sur la branche par défaut.
+# Contraintes d'infrastructure : .claude/rules/stack-conventions.md, §ci/qualite.
 #
 # Le nom du workflow est le texte du badge du README (badges-readme.md) :
-# il est commun a tous les depots de l'agence et ne se renomme pas.
+# il est commun à tous les dépôts de l'agence et ne se renomme pas.
 name: Qualité et déploiement
 
 on:
   push:
     branches: [main, develop]
+    paths-ignore: ['docs/**', '*.md']
   pull_request:
     branches: [main, develop]
+    # ready_for_review : un brouillon passé en revue lance enfin les portes.
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore: ['docs/**', '*.md']
+  workflow_dispatch:
+
+# Un nouveau push sur la même PR annule le passage précédent ; jamais hors PR :
+# un déploiement ne s'interrompt pas en route.
+concurrency:
+  group: qualite-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Le code applicatif vit dans app/, la racine ne porte que l'infrastructure
-# (section manifeste/fichiers). Les jobs qui ne font aucun checkout — agregateur et
+# (section manifeste/fichiers). Les jobs qui ne font aucun checkout — le
 # deploiement — remettent ce chemin a la racine.
 defaults:
   run:
     working-directory: app
 
 env:
-  # Suit la BRANCHE de PHP_VERSION du .env racine (setup-php ne prend que
-  # major.minor ; "update: true" amene le dernier correctif) — jamais plus recente que l'image de
-  # production. Toute montee de version touche les deux fichiers, plus le
-  # defaut de .github/actions/php/action.yml.
+  # La BRANCHE PHP de la stack, pas le correctif epingle dans le .env :
+  # setup-php ne prend que major.minor (voir .github/actions/php). Le
+  # correctif exact n'a pas de sens ici — le runner n'est pas l'image de
+  # production, il est amene au dernier correctif par "update: true".
   PHP_VERSION: '8.5'
 
   # La CI n'utilise pas Docker Compose : rien n'injecte les variables du
@@ -37,13 +53,55 @@ env:
   DATABASE_URL: 'postgresql://app:app@127.0.0.1:5432/app?serverVersion=18&charset=utf8'
 
 jobs:
-  # --- Porte 1 — rien en amont : c'est la moins chere, elle garde les autres.
-  coherence:
-    name: Cohérence du dépôt
+  # Porte 1 : contrôles statiques, sans base ni service. Ils s'exécutent tous, même si l'un échoue,
+  # pour tout corriger en un passage ; la porte suivante n'attend que celle-ci verte. Un job par
+  # phase, pas par outil : chaque job refait l'installation et est facturé au moins une minute.
+  statique:
+    name: Qualité — statique
+    # push sur develop : utile seulement si la pré-production se déploie ; sinon la PR a déjà tout vérifié.
+    if: >-
+      github.event.pull_request.draft != true &&
+      (github.event_name != 'push' || github.ref != 'refs/heads/develop' || vars.DEPLOIEMENT_STAGING == 'oui')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      # « true » quand l'image a pu changer : décide du job image sur une PR.
+      image: ${{ steps.perimetre.outputs.image }}
+      # « true » quand l'interface a pu changer : décide du job interface sur une PR.
+      ui: ${{ steps.perimetre.outputs.ui }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Sur une PR, le commit de fusion et son premier parent : de quoi lister les fichiers touches.
+          fetch-depth: 2
+
+      - name: Perimetre de l'image et de l'interface
+        id: perimetre
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] || git diff --name-only HEAD^1 HEAD | grep -qE '^(app/(templates|assets|public|translations|themes|web)/|frontend/|e2e/|app/tests/E2E/|docker/|compose.*\.yml$)'; then
+            echo "ui=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ui=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "${{ github.event_name }}" != "pull_request" ] || git diff --name-only HEAD^1 HEAD | grep -qE '^(docker/|frontend/|compose.*\.yml$|\.env$|app/(composer\.(json|lock)|package(-lock)?\.json|webpack\.config\.js)$)'; then
+            echo "image=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "image=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: ./.github/actions/php
+        id: php
+
+      # Le runner prend le dernier patch de la branche, l'image celui que le .env epingle : un ecart explique
+      # « passe en local, echoue en CI » (style, analyse). Il se voit ici, sans faire echouer la porte.
+      - name: PHP du runner et PHP du .env
+        run: |
+          runner=$(php -r 'echo PHP_VERSION;')
+          epingle=$(sed -n 's/^PHP_VERSION=\([0-9.]*\).*/\1/p' ../.env | head -n1)
+          if [ -n "$epingle" ] && [ "$runner" != "$epingle" ]; then
+            echo "⚠ **PHP** — le runner est en $runner, le .env epingle $epingle : un ecart de style ou d'analyse entre le poste et la CI peut venir de la. Aligner le .env (resolve-versions.sh)." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::PHP du runner ($runner) different de PHP_VERSION du .env ($epingle)"
+          fi
 
       # Plus de « || true » : il avalait un composer.json reellement
       # invalide. La garde sur le fichier suffit.
@@ -56,41 +114,30 @@ jobs:
           fi
 
       - name: Lints Symfony
+        if: ${{ !cancelled() && steps.php.outcome == 'success' }}
         run: |
           [ -f bin/console ] || { echo "bin/console absent — ignore."; exit 0; }
           php bin/console lint:twig templates 2>/dev/null || true
           php bin/console lint:yaml config
           php bin/console lint:container
 
-  # --- Porte 2 — ne depend de rien : une vulnerabilite connue est vraie que
-  # le code soit bien indente ou non, et c'est la seule porte dont l'echec
-  # peut exiger une action le jour meme.
-  securite:
-    name: Audit des dépendances
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/php
-
       # Bloquant : « cmd || true » avalerait une vulnerabilite connue.
+      # `--abandoned=report` : un paquet abandonne est signale mais ne fait pas
+      # echouer la porte. Par defaut Composer sort en erreur dessus (audit.abandoned =
+      # fail), ce qui rougit la seule porte censee exiger une action le jour meme
+      # alors qu'aucune faille n'existe — constate sur doctrine/common, tire en
+      # transitif par doctrine/orm, sans remplacant propose.
       - name: Audit des dependances
+        if: ${{ !cancelled() && steps.php.outcome == 'success' }}
         run: |
           [ -f composer.lock ] || { echo "composer.lock absent — ignore."; exit 0; }
-          composer audit
-
-  # --- Porte 3
-  style:
-    name: Style de code
-    needs: coherence
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/php
+          composer audit --abandoned=report
 
       # Une porte ignoree doit se voir sans ouvrir le job : sinon elle le
       # reste pour toujours. D'ou le resume d'execution, lisible depuis la
       # pull request.
       - name: Style du code
+        if: ${{ !cancelled() && steps.php.outcome == 'success' }}
         run: |
           if [ -x vendor/bin/php-cs-fixer ]; then
             vendor/bin/php-cs-fixer fix --dry-run --diff
@@ -99,16 +146,8 @@ jobs:
             echo "PHP CS Fixer absent — porte ignoree."
           fi
 
-  # --- Porte 4
-  analyse:
-    name: Analyse statique
-    needs: coherence
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/php
-
       - name: Analyse statique
+        if: ${{ !cancelled() && steps.php.outcome == 'success' }}
         run: |
           if [ -x vendor/bin/phpstan ]; then
             # phpstan-symfony lit le conteneur compile en environnement
@@ -123,16 +162,8 @@ jobs:
             echo "PHPStan absent — porte ignoree."
           fi
 
-  # --- Porte 5 — frontieres entre couches ou modules.
-  frontieres:
-    name: Frontières du code
-    needs: coherence
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/php
-
       - name: Frontieres du code
+        if: ${{ !cancelled() && steps.php.outcome == 'success' }}
         run: |
           if [ -x vendor/bin/deptrac ] && [ -f deptrac.yaml ]; then
             vendor/bin/deptrac analyse --no-progress
@@ -141,12 +172,12 @@ jobs:
             echo "Deptrac non configure — porte ignoree."
           fi
 
-  # --- Porte 6 — la plus chere : elle attend que le code soit propre et
-  # analyse avant d'allumer une base de donnees.
+  # Porte 2 : schéma, compilation de la feuille de style et tests, sur une base neuve.
   tests:
-    name: Tests unitaires et d'intégration
-    needs: [style, analyse]
+    name: Qualité — tests
+    needs: statique
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Suit POSTGRES_VERSION du .env racine, comme PHP_VERSION ci-dessus.
     services:
       database:
@@ -163,18 +194,20 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/php
 
-      # Les tests fonctionnels touchent la base : le schema de test (suffixe _test
-      # de Doctrine) se construit par les migrations, comme en production. Sans
-      # cette etape, tout test qui ecrit echoue sur « relation ... does not exist »,
-      # alors que la base de developpement, elle, est a jour.
-      - name: Base de test
+      - name: Schema en phase avec les entites
         run: |
-          ls migrations/*.php >/dev/null 2>&1 || { echo "Aucune migration — etape ignoree."; exit 0; }
-          php bin/console doctrine:database:create --env=test --if-not-exists --no-interaction
-          php bin/console doctrine:migrations:migrate --env=test --no-interaction
+          [ -f bin/console ] || { echo "bin/console absent — ignore."; exit 0; }
+          # Seule l'absence reelle de migrations fait passer la porte : un echec de
+          # migration l'annoncait auparavant comme une absence, en vert.
+          if ! ls migrations/*.php >/dev/null 2>&1; then
+            echo "Aucune migration Doctrine — porte ignoree."; exit 0
+          fi
+          php bin/console doctrine:database:create --if-not-exists --no-interaction
+          php bin/console doctrine:migrations:migrate --no-interaction
+          php bin/console doctrine:schema:validate
 
       # Les gabarits referencent la feuille de style : sans compilation, toute
       # page echoue au rendu sur « Unable to find asset "tailwindcss" » et
@@ -203,77 +236,122 @@ jobs:
             echo "PHPUnit absent — porte ignoree."
           fi
 
-  # --- Porte 7 — job distinct, et non une etape du precedent : une suite de
-  # tests construit souvent son schema directement, sans passer par les
-  # migrations. Rejouees sur la meme base, celles-ci echoueraient sur
-  # « table ... already exists » — un faux echec qui ne dit rien de l'etat
-  # reel des migrations. Un job separe recoit une base neuve, ce qui
-  # supprime la seconde URL de base qu'il fallait auparavant bricoler.
-  migrations:
-    name: Schéma et migrations
-    needs: coherence
-    runs-on: ubuntu-latest
-    # Suit POSTGRES_VERSION du .env racine, comme PHP_VERSION ci-dessus.
-    services:
-      database:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: app
-          POSTGRES_PASSWORD: app
-          POSTGRES_DB: app
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U app"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/php
 
-      - name: Schema en phase avec les entites
-        run: |
-          [ -f bin/console ] || { echo "bin/console absent — ignore."; exit 0; }
-          # Seule l'absence reelle de migrations fait passer la porte : un echec de
-          # migration l'annoncait auparavant comme une absence, en vert.
-          if ! ls migrations/*.php >/dev/null 2>&1; then
-            echo "Aucune migration Doctrine — porte ignoree."; exit 0
-          fi
-          php bin/console doctrine:database:create --if-not-exists --no-interaction
-          php bin/console doctrine:migrations:migrate --no-interaction
-          php bin/console doctrine:schema:validate
-
-  # --- Agregateur : un seul controle requis par la protection de branche.
-  # Ajouter ou renommer une porte ne casse plus la regle GitHub en silence.
-  portes:
-    name: Portes qualité
-    needs: [coherence, securite, style, analyse, frontieres, tests, migrations]
-    if: always()
+  # Porte 3 : build du stage prod. L'image qui part en production se construit ici, sans être publiée : un
+  # Dockerfile cassé se voit avant le déploiement. Elle ne tourne que si l'image a pu changer (condition
+  # calculée dans « statique » : un job ignoré ne coûte rien, une étape sautée coûterait une minute).
+  image:
+    name: Image — build du stage prod
+    needs: [statique, tests]
+    if: github.event_name != 'pull_request' || needs.statique.outputs.image == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: .
     steps:
-      # Par env: et non en interpolation directe — un resultat interpole est
-      # recopie dans le corps du script avant execution.
-      - name: Verdict des portes
-        env:
-          RESULTATS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "Resultats : $RESULTATS"
-          case "$RESULTATS" in
-            *failure*|*cancelled*)
-              echo "Au moins une porte qualite a cede." >&2
-              exit 1
-              ;;
-          esac
-          echo "Toutes les portes qualite sont vertes."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Dockerfile present ?
+        id: dockerfile
+        run: |
+          if [ -f docker/php/Dockerfile ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "⊘ **Image** — docker/php/Dockerfile absent." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Les ARG du Dockerfile qui ont une valeur dans le .env racine (PHP_VERSION, FRANKENPHP_VERSION, NODE_VERSION…)
+      # : une seule source de versions, sans liste à tenir ici.
+      - name: Versions du .env racine
+        id: versions
+        if: steps.dockerfile.outputs.present == 'true'
+        run: |
+          args=""
+          for a in $(sed -n 's/^ARG \([A-Z_]*\)$/\1/p' docker/php/Dockerfile | sort -u); do
+            v=$(sed -n "s/^$a=//p" .env | head -n1)
+            [ -n "$v" ] && args="$args$a=$v"$'\n'
+          done
+          { echo "args<<EOF"; printf '%s' "$args"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+        if: steps.dockerfile.outputs.present == 'true'
+
+      - name: docker build (stage prod)
+        if: steps.dockerfile.outputs.present == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/php/Dockerfile
+          target: prod
+          push: false
+          build-args: ${{ steps.versions.outputs.args }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Porte 4 : parcours d'interface, @smoke seulement (court). Le parcours complet se joue en local
+  # avant la fusion (make avant-merge). Sur une PR : seulement si l'interface change (sortie ui de
+  # la porte statique) ; un job ignoré ne coûte rien.
+  interface:
+    name: Parcours d'interface (smoke)
+    needs: [statique, tests]
+    if: github.event_name != 'pull_request' || needs.statique.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Parcours presents ?
+        id: e2e
+        run: |
+          if [ -f outils/e2e.sh ] && { [ -d e2e ] || [ -d app/tests/E2E ]; }; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "⊘ **Parcours d'interface** — outils/e2e.sh ou e2e/ absent (installer-projet.sh)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # vendor/ avant tout build du front : les paquets UX de Symfony sont des « file:vendor/... » du
+      # package.json, et `npm ci` puis Encore echouent sans eux (« ux-turbo/package.json could not be found »).
+      - uses: ./.github/actions/php
+        if: steps.e2e.outputs.present == 'true'
+
+      # Le conteneur de developpement monte app/ et lit public/build : un front Webpack Encore se compile
+      # avant, sur le runner, en mode developpement. Sans webpack.config.js, rien a compiler.
+      - name: Build du front (developpement)
+        if: steps.e2e.outputs.present == 'true'
+        working-directory: app
+        run: |
+          if [ -f webpack.config.js ]; then
+            npm ci --no-audit --no-fund
+            npm run dev
+          else
+            echo "Pas de webpack.config.js : aucun front a compiler."
+          fi
+
+      # Le .env racine fixe l'utilisateur du poste de developpement ; le runner a le sien.
+      - name: Demarrer le stack de developpement
+        if: steps.e2e.outputs.present == 'true'
+        run: |
+          echo "USER_ID=$(id -u)" >> "$GITHUB_ENV"
+          echo "GROUP_ID=$(id -g)" >> "$GITHUB_ENV"
+          USER_ID=$(id -u) GROUP_ID=$(id -g) docker compose up -d --wait
+
+      - name: Parcours @smoke
+        if: steps.e2e.outputs.present == 'true'
+        run: outils/e2e.sh --smoke
+
+      - name: Journaux du stack en cas d'echec
+        if: failure()
+        run: docker compose logs --tail=200
 
   deploiement-staging:
     name: Déploiement — staging
-    needs: portes
+    needs: [statique, tests, interface, image]
     # Deux gardes cumulees :
     #   - jamais sur une pull request, ni depuis une autre branche : une PR
     #     d'un depot tiers deploierait du code non relu ;
@@ -359,7 +437,7 @@ jobs:
 
   deploiement-prod:
     name: Déploiement — prod
-    needs: portes
+    needs: [statique, tests, interface, image]
     # Deux gardes cumulees :
     #   - jamais sur une pull request, ni depuis une autre branche : une PR
     #     d'un depot tiers deploierait du code non relu ;
