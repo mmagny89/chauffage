@@ -11,9 +11,13 @@
 # quand son outil est absent — comme dans le workflow généré. Une porte qui ne tourne pas ici
 # n'est jamais comptée comme réussie.
 #
-# Rien n'est écrit dans la base de développement : la base `app_ci` est créée puis supprimée.
+# Rien n'est écrit dans la base de développement : la base jetable `<base>_ci` est créée puis supprimée.
 # Les portes du front (npm) se rejouent à part : `docker compose --profile frontend exec node …`.
 set -uo pipefail
+
+# Annonce au pont (vue privée de l'équipage) : sans effet si equipage-signal.sh est absent.
+SIGNAL="$(cd "$(dirname "$0")" && pwd)/equipage-signal.sh"
+signal() { if [ -x "$SIGNAL" ]; then "$SIGNAL" "$@"; fi; return 0; }
 
 cd "$(dirname "$0")/.." || exit 1
 projet=$(basename "$PWD")
@@ -23,11 +27,15 @@ workflow=.github/workflows/qualite.yml
 php() { docker compose exec -T php "$@"; }
 
 url_dev=$(php sh -c 'printf %s "$DATABASE_URL"') || { echo "ci-local : conteneur php injoignable (stack démarré ?)." >&2; exit 1; }
-case "$url_dev" in
-	*/app\?*) ;;
-	*) echo "ci-local : DATABASE_URL inattendue (base « app » attendue, convention du stack)." >&2; exit 1 ;;
+# Nom de la base de dev, lu dans l'URL (« app » par convention du stack, mais un projet peut
+# avoir la sienne : « edj »). La base jetable est « <nom>_ci ».
+base_dev=$(printf '%s' "$url_dev" | sed -nE 's#^[a-z+]+://[^/]+/([A-Za-z0-9_]+)(\?.*)?$#\1#p')
+case "$base_dev" in
+	'') echo "ci-local : DATABASE_URL inattendue (nom de base introuvable)." >&2; exit 1 ;;
+	*_ci) echo "ci-local : la base de dev se termine par _ci ($base_dev) : refus, elle serait supprimée." >&2; exit 1 ;;
 esac
-url_ci=${url_dev/\/app\?/\/app_ci?}
+base_ci=${base_dev}_ci
+url_ci=${url_dev/\/$base_dev\?/\/$base_ci\?}
 chemin_conteneur=$(php sh -c 'printf %s "$PATH"')
 
 # Variables du bloc `env:` de niveau 0 du workflow. PHP_VERSION ne concerne que le runner ;
@@ -48,7 +56,8 @@ env_ci+=("DATABASE_URL=$url_ci")
 ci() { docker compose exec -T php env -i PATH="$chemin_conteneur" HOME=/tmp ${env_ci[@]+"${env_ci[@]}"} "$@"; }
 
 journal=$(mktemp)
-trap 'rm -f "$journal"' EXIT
+signal debut outil ci-local.sh
+trap 'rc=$?; rm -f "$journal"; if [ "$rc" -eq 0 ]; then signal fin outil ci-local.sh; else signal fin outil ci-local.sh echec; fi' EXIT
 echecs=0
 ignorees=0
 
@@ -61,9 +70,14 @@ porte() {
 		ignorees=$((ignorees + 1))
 		return
 	fi
+	local id
+	id="porte-$(printf '%s' "$nom" | tr -cd 'A-Za-z0-9' | cut -c1-40)"
+	signal debut test "$id"
 	if "$@" > "$journal" 2>&1; then
+		signal fin test "$id"
 		echo "  ok  $nom"
 	else
+		signal fin test "$id" echec
 		echo "  ÉCHEC  $nom"
 		tail -n 25 "$journal" | sed 's/^/        /'
 		echecs=$((echecs + 1))
@@ -77,11 +91,14 @@ porte "Lints Symfony (conteneur)" '[ -f bin/console ]' ci php bin/console lint:c
 porte "Audit des dépendances" '[ -f composer.lock ]' ci composer audit --abandoned=report
 porte "Style (PHP CS Fixer)" '[ -x vendor/bin/php-cs-fixer ] && ls .php-cs-fixer*.php > /dev/null 2>&1' ci vendor/bin/php-cs-fixer fix --dry-run --diff
 porte "Analyse statique (PHPStan)" '[ -x vendor/bin/phpstan ]' ci sh -c 'APP_DEBUG=1 php bin/console cache:warmup --env=dev && vendor/bin/phpstan analyse --no-progress'
+porte "Frontières du code (Deptrac)" '[ -x vendor/bin/deptrac ] && [ -f deptrac.yaml ]' ci vendor/bin/deptrac analyse --no-progress
 porte "Base de test créée et migrée" '[ -f bin/console ] && [ -d migrations ]' ci sh -c 'php bin/console doctrine:database:create --env=test --if-not-exists --no-interaction && php bin/console doctrine:migrations:migrate --env=test --no-interaction'
-porte "Tests PHP (PHPUnit)" '[ -x vendor/bin/phpunit ]' ci vendor/bin/phpunit
+# En parallèle quand le projet le prévoit (tests/parallel.sh et ParaTest), sinon en séquence ; la CI
+# GitHub reste séquentielle.
+porte "Tests PHP (PHPUnit)" '[ -x vendor/bin/phpunit ]' ci sh -c 'if [ -f tests/parallel.sh ] && [ -x vendor/bin/paratest ]; then sh tests/parallel.sh; else vendor/bin/phpunit; fi'
 
-# Nettoyage : la base jetable ne doit pas survivre à l'essai.
-docker compose exec -T database sh -c 'psql -U "$POSTGRES_USER" -d postgres -qc "DROP DATABASE IF EXISTS app_ci WITH (FORCE)"' > /dev/null 2>&1
+# Nettoyage : la base jetable et ses bases de test (<base>_test, <base>_test1…, créées par PHPUnit) ne doivent pas survivre à l'essai.
+docker compose exec -T -e BASE="$base_ci" database sh -c 'for b in $(psql -U "$POSTGRES_USER" -d postgres -Atc "SELECT datname FROM pg_database WHERE datname = '\''$BASE'\'' OR datname LIKE '\''${BASE}\_test%'\''"); do psql -U "$POSTGRES_USER" -d postgres -qc "DROP DATABASE IF EXISTS \"$b\" WITH (FORCE)"; done' > /dev/null 2>&1
 
 if [ "$echecs" -gt 0 ]; then
 	echo "── $echecs porte(s) en échec."
