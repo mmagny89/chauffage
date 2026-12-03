@@ -352,6 +352,12 @@ jobs:
             echo "Bundle Tailwind absent — etape ignoree."
           fi
 
+      # APP_SECRET vit dans app/.env.local, ignore par git : sans lui, toute page repond 500
+      # (« A non-empty secret is required »). Valeur jetable, propre a ce run.
+      - name: Secret applicatif jetable
+        if: steps.e2e.outputs.present == 'true'
+        run: echo "APP_SECRET=$(openssl rand -hex 32)" > app/.env.local
+
       # Le .env racine fixe l'utilisateur du poste de developpement ; le runner a le sien.
       - name: Demarrer le stack de developpement
         if: steps.e2e.outputs.present == 'true'
